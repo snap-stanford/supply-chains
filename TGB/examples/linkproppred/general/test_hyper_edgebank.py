@@ -18,6 +18,7 @@ from torch_geometric.loader import TemporalDataLoader
 from tgb.linkproppred.logger import TensorboardLogger
 from tgb.utils.utils import *
 from tgb.linkproppred.evaluate import Evaluator
+from tgb.utils.edge_features import normalize_edge_features
 from tgb.linkproppred.dataset_pyg import PyGLinkPropPredDataset, PyGLinkPropPredDatasetHyper
 
 from modules.hyper_edgebank import HyperEdgeBankPredictor
@@ -43,7 +44,7 @@ def test_edgebank(loader, neg_sampler, split_mode, evaluator, metric, edgebank, 
         perf_metric: the result of the performance evaluaiton
     """
     perf_list = []  # mean metric per batch
-    perf_list_rmse = [] # mean rmse per batch 
+    squared_error = 0.0
     batch_size = []
     for pos_batch in tqdm(loader):
         pos_src, pos_prod, pos_dst, pos_t, pos_msg = (
@@ -82,16 +83,13 @@ def test_edgebank(loader, neg_sampler, split_mode, evaluator, metric, edgebank, 
         _, y_amt_pred = edgebank.predict(pos_src.flatten(), pos_dst.flatten(), pos_prod.flatten(),
                                   use_counts=use_counts, use_median=use_median)
         y_amt_pred = y_amt_pred.reshape(bs, 1)
-        criterion = torch.nn.MSELoss()
-        rmse = torch.sqrt(criterion(y_amt_pred, pos_msg))
-        perf_list_rmse.append(rmse)
+        squared_error += float((y_amt_pred - pos_msg[:, :1]).square().sum())
 
         batch_size.append(len(pos_src))
         
     num = (torch.tensor(perf_list) * torch.tensor(batch_size)).sum()
-    num_rmse = (torch.tensor(perf_list_rmse) * torch.tensor(batch_size)).sum()
     denom = torch.tensor(batch_size).sum()
-    perf_metrics, perf_rmse = float(num/denom), float(num_rmse/denom)
+    perf_metrics, perf_rmse = float(num/denom), math.sqrt(squared_error / sum(batch_size))
     return perf_metrics, perf_rmse
 
 
@@ -112,22 +110,8 @@ def test_edgebank_on_dataset(args):
     metric = dataset.eval_metric
     evaluator = Evaluator(name=args.dataset)
 
-    # apply log scaling and standard scaling to edge features    
-    for d in range(data.msg.shape[1]):
-        vals = data.msg[:, d]
-        assert (vals >= 0).all()  # if we are logging, all values need to be positive
-        min_val = torch.min(vals[vals > 0])  # minimum value greater than 0
-        vals = torch.clip(vals, min_val, None)  # clip so we don't take log of 0
-        vals = torch.log(vals)  # log scale
-        mean = torch.mean(vals)
-        std = torch.std(vals)
-        if d == 0:  # save so that we can use to scale inventory module caps in get_y_pred 
-            AMT_MEAN = mean
-            AMT_STD = std
-        vals = (vals - mean) / std  # standard scaling
-        data.msg[:, d] = vals
-    print(f"after log scaling, mean={data.msg.mean()}, std={data.msg.std()}") 
-    
+    data.msg, _, _ = normalize_edge_features(data.msg, dataset.train_mask)
+
     train_data = data[dataset.train_mask]
     val_data = data[dataset.val_mask]
     test_data = data[dataset.test_mask]
@@ -139,7 +123,7 @@ def test_edgebank_on_dataset(args):
     # initialize and fit HyperEdgeBank
     print(f'HyperEdgeBank results on {args.dataset}...')
     edgebank = HyperEdgeBankPredictor(NUM_FIRMS, NUM_PRODUCTS, consecutive=True)
-    edgebank.fit(train_data.src, train_data.dst, train_data.prod, train_data.msg)
+    edgebank.fit(train_data.src, train_data.dst, train_data.prod, train_data.msg[:, :1])
     
     dataset.load_val_ns()  # load validation negative samples
     val_bin, val_rmse_mean = test_edgebank(val_loader, neg_sampler, "val", evaluator, metric, edgebank, use_counts=False, use_median=False)  # binary on validation set
