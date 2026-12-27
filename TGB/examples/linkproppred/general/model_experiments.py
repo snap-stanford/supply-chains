@@ -64,6 +64,7 @@ def get_y_pred_for_batch(batch, model, neighbor_loader, data, device,
         update_loss: Tensor float
     """
     assert MODEL_NAME in {'TGNPL', 'GRAPHMIXER'} or include_inventory
+    y_amt_pred = None
     # use global variables when arguments are not specified
     if num_firms is None:
         num_firms = NUM_FIRMS
@@ -589,12 +590,9 @@ def repeat_tensor(t, k):
     When k = 2, tensor([1, 2, 3]) becomes tensor([1, 1, 2, 2, 3, 3]).
     Used to align the ordering of neighbor loader 'e_id' and data
     """
-    if len(t.shape)==1:
-        return t.reshape(-1, 1).repeat(1, k).reshape(t.shape[0]*k)
-    elif len(t.shape)==2:
-        return t.reshape(-1, 1).repeat(1, k).reshape(t.shape[0]*k, 1)
-    else:
+    if t.dim() not in (1, 2):
         raise Exception("repeat_tensor: Not Applicable")
+    return t.repeat_interleave(k, dim=0)
 
 def parse_args():
     """
@@ -625,7 +623,7 @@ def parse_args():
     parser.add_argument('--token_dim_expansion_factor', type=float, default=0.5, help='token dimension expansion factor in MLPMixer')
     parser.add_argument('--channel_dim_expansion_factor', type=float, default=4.0, help='channel dimension expansion factor in MLPMixer')
     parser.add_argument('--node_features_dim', type=int, help='Node features dimension', default=10)
-    parser.add_argument('--num_channels', type=int, help='MLP projection dimension', defalt=10)
+    parser.add_argument('--num_channels', type=int, help='MLP projection dimension', default=10)
 
     # inventory module parameters
     parser.add_argument('--use_inventory', action='store_true', help='Whether to use inventory module')
@@ -659,12 +657,8 @@ def parse_args():
     parser.add_argument('--tensorboard', action='store_true', help='Tensorboard support')
     parser.add_argument('--gpu', type=int, help='Which GPU to use', default=0)
     
-    try:
-        args = parser.parse_args()
-        defaults = parser.parse_args([])
-    except:
-        parser.print_help()
-        sys.exit(0)
+    args = parser.parse_args()
+    defaults = parser.parse_args([])
     return args, defaults, sys.argv
 
 def get_unique_id_for_experiment(args):
@@ -802,6 +796,7 @@ def set_up_model(args, data, device, num_firms=None, num_products=None):
     if not args.skip_amount:
         amt_pred = DecoderTGNPL(in_channels=emb_dim).to(device)  # can use the same architecture
         model['amount_pred'] = amt_pred
+        all_params.update(amt_pred.parameters())
 
     # add inventory module if required
     if MODEL_NAME == 'INVENTORY' or args.use_inventory:
