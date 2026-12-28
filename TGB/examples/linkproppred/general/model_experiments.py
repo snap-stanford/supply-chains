@@ -25,6 +25,7 @@ from torch_geometric.nn import TransformerConv
 from tgb.linkproppred.logger import TensorboardLogger
 from tgb.utils.utils import *
 from tgb.linkproppred.evaluate import Evaluator
+from tgb.utils.edge_features import normalize_edge_features
 from modules.graphmixer import GraphMixer
 from modules.decoder import DecoderTGNPL
 from modules.emb_module import *
@@ -523,11 +524,10 @@ def test(model, neighbor_loader, data, data_loader, neg_sampler, evaluator, devi
         link_perf = evaluator.eval(input_dict)[metric]  # link prediction performance
         total_perf_dict['link_pred'] += link_perf * batch.num_events
         
-        if 'amount_pred' in model:  # amount prediction perforamance
-            criterion = torch.nn.MSELoss()
-            target = batch.msg[:, :1]  # amount is always first feature in msg
-            rmse = torch.sqrt(criterion(y_amt_pred, target))  # RMSE
-            total_perf_dict['amount_pred'] += float(rmse) * batch.num_events
+        if 'amount_pred' in model:
+            target = batch.msg[:, :1]  # amount is always the first feature
+            total_perf_dict['amount_pred'] += float((y_amt_pred - target).square().sum())
+
         total_num_events += batch.num_events
         
         # Update time-varying states with ground-truth transactions
@@ -542,6 +542,7 @@ def test(model, neighbor_loader, data, data_loader, neg_sampler, evaluator, devi
     
     for p, total in total_perf_dict.items():
         total_perf_dict[p] = total / total_num_events
+    total_perf_dict['amount_pred'] = math.sqrt(total_perf_dict['amount_pred'])
     return total_perf_dict
 
 @torch.no_grad()
@@ -845,30 +846,16 @@ def set_up_data(args, data, dataset):
     if MODEL_NAME == 'INVENTORY' or args.use_inventory:
         data.amt = raw_amts  # need to store raw amounts for inventory module
     
-    # apply log scaling and standard scaling to edge features    
-    for d in range(data.msg.shape[1]):
-        vals = data.msg[:, d]
-        assert (vals >= 0).all()  # if we are logging, all values need to be positive
-        min_val = torch.min(vals[vals > 0])  # minimum value greater than 0
-        vals = torch.clip(vals, min_val, None)  # clip so we don't take log of 0
-        vals = torch.log(vals)  # log scale
-        mean = torch.mean(vals)
-        std = torch.std(vals)
-        if d == 0:  # save so that we can use to scale inventory module caps in get_y_pred 
-            AMT_MEAN = mean
-            AMT_STD = std
-            print(f"Amount mean = {AMT_MEAN:0.6f}, std = {AMT_STD:0.6f}")
-        vals = (vals - mean) / std  # standard scaling
-        data.msg[:, d] = vals
-        
-    if args.num_train_days == -1:
-        train_data = data[dataset.train_mask]
-    else:
+    train_mask = dataset.train_mask.to(data.t.device)
+    if args.num_train_days != -1:
         assert args.num_train_days > 0
-        train_days = data.t[dataset.train_mask].unique()  # original set of train days
-        days_to_keep = train_days[-args.num_train_days:]  # keep train days from the end, since val follows train
-        new_train_mask = torch.isin(data.t, days_to_keep)
-        train_data = data[new_train_mask]
+        train_days = data.t[train_mask].unique()
+        days_to_keep = train_days[-args.num_train_days:]
+        train_mask = train_mask & torch.isin(data.t, days_to_keep)
+
+    data.msg, AMT_MEAN, AMT_STD = normalize_edge_features(data.msg, train_mask)
+    print(f"Amount mean = {AMT_MEAN:0.6f}, std = {AMT_STD:0.6f}")
+    train_data = data[train_mask]
     val_data = data[dataset.val_mask]
     test_data = data[dataset.test_mask]
     print('Train: N=%d, %d days; Val: N=%d, %d days; Test: N=%d, %d days' % 
